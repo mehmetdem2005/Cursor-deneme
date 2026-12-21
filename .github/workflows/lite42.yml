@@ -1,0 +1,78 @@
+name: Lite 42 Mali compatibility
+on:
+  push:
+    branches: [release/lite42]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UPSTREAM_URL: https://github.com/simfeo/blender/releases/download/android-alpha-3/blender-lite.apk
+      UPSTREAM_SHA256: a9a3abeed1cb69c723071a718fdb19846a5b01421271cca0e65f258a417e7e7b
+      APKTOOL_URL: https://github.com/iBotPeaches/Apktool/releases/download/v2.12.1/apktool_2.12.1.jar
+      APKTOOL_JAR: apktool.jar
+
+    steps:
+      - name: Checkout release
+        uses: actions/checkout@v5
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK, NDK and ELF tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_MANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          test -n "$SDK_MANAGER" && test -x "$SDK_MANAGER"
+          "$SDK_MANAGER" --install "build-tools;35.0.0" "platforms;android-35"
+          NDK_CLANG="$(find "$SDK_ROOT/ndk" -type f -name aarch64-linux-android30-clang -print -quit 2>/dev/null || true)"
+          if [ -z "$NDK_CLANG" ]; then
+            "$SDK_MANAGER" --install "ndk;28.2.13676358"
+            NDK_CLANG="$(find "$SDK_ROOT/ndk" -type f -name aarch64-linux-android30-clang -print -quit)"
+          fi
+          test -n "$NDK_CLANG" && test -x "$NDK_CLANG"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_CLANG=$NDK_CLANG" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf
+          python3 -m pip install --user "pyelftools==0.32"
+
+      - name: Run compatibility tests
+        shell: bash
+        run: |
+          python3 -m py_compile scripts/*.py addon/mobile_speed.py addon/ultra_survival.py addon/safe_edit.py addon/touch_modeling.py
+          python3 -m unittest discover -s tests -v
+
+      - name: Download pinned real Blender Lite APK
+        shell: bash
+        run: |
+          curl -fLSs --retry 5 --retry-delay 4 "$UPSTREAM_URL" -o upstream.apk
+          printf '%s  %s\n' "$UPSTREAM_SHA256" upstream.apk | sha256sum --check
+          curl -fLSs --retry 5 --retry-delay 4 "$APKTOOL_URL" -o apktool.jar
+          java -jar apktool.jar --version
+
+      - name: Build, sign and verify experimental APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_BLENDER_RENDERDIV=2 ANDROID_BLENDER_MATERIAL_GUARD=1 ANDROID_BLENDER_AUDIO_OFF=1
+          APK=Blender-Lite-v42.apk
+          bash scripts/repack42.sh upstream.apk "$APK"
+          python3 scripts/verify_runtime.py "$APK" addon/safe_edit.py addon/touch_modeling.py
+          "$ANDROID_BUILD_TOOLS/aapt" dump badging "$APK" > badging.txt
+          grep -F "package: name='org.blender.lite042'" badging.txt
+          grep -F "launchable-activity: name='org.blender.blender.BlenderActivity'" badging.txt
+          python3 scripts/check42.py "$APK"
+          sha256sum "$APK" >> V42.md
+      - name: Publish Lite 42
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create android11-v42-mali Blender-Lite-v42.apk --target "$GITHUB_SHA" --title "Blender Lite v42 — Mali / Alpha 3 (experimental)" --notes-file V42.md --prerelease

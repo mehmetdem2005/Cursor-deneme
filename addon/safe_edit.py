@@ -7,6 +7,7 @@ from bpy.app.handlers import persistent
 ENABLED = True
 PREVIOUS_SYSTEM = {}
 PREVIOUS_EDIT = {}
+PREVIOUS_NODES = {}
 PREVIOUS_VIEW = {}
 
 # Independent, reversible depth-only viewport profile. Keep all native GPU
@@ -25,11 +26,22 @@ def set_value(obj, name, value):
 
 
 def viewports():
-    wm = bpy.context.window_manager
-    if wm is None:
-        return []
-    return [area.spaces.active for win in wm.windows
-            for area in win.screen.areas if area.type == 'VIEW_3D']
+    # Include inactive layouts before switching to Shading can start EEVEE.
+    return all_viewports()
+
+
+def guard_shader_editors():
+    if not ENABLED or bpy.app.background or bpy.context.mode != 'OBJECT':
+        return
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != 'NODE_EDITOR':
+                continue
+            space = area.spaces.active
+            if space.tree_type == 'ShaderNodeTree':
+                overlay = space.overlay
+                PREVIOUS_NODES.setdefault(space.as_pointer(), overlay.show_previews)
+                set_value(overlay, 'show_previews', False)
 
 
 def configure_autosave():
@@ -97,6 +109,13 @@ def restore_view():
             for key, val in old[1].items():
                 set_value(space.overlay, key, val)
     PREVIOUS_VIEW.clear()
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type == 'NODE_EDITOR':
+                space = area.spaces.active
+                if space.as_pointer() in PREVIOUS_NODES:
+                    set_value(space.overlay, 'show_previews', PREVIOUS_NODES[space.as_pointer()])
+    PREVIOUS_NODES.clear()
     for key, val in PREVIOUS_SYSTEM.items():
         set_value(bpy.context.preferences.system, key, val)
     PREVIOUS_SYSTEM.clear()
@@ -109,6 +128,7 @@ def restore_view():
 @persistent
 def on_load_pre(_unused):
     PREVIOUS_VIEW.clear()
+    PREVIOUS_NODES.clear()
     # Global preferences survive file loads. Keep their original values.
     PREVIOUS_CLIP.clear()
 
@@ -116,6 +136,7 @@ def on_load_pre(_unused):
 @persistent
 def on_load_post(_unused):
     configure_autosave()
+    guard_shader_editors()
     apply_low_gpu()
     apply_depth_profile(bpy.context)  # Object Mode only; one shot on load
 
@@ -392,6 +413,36 @@ class WM_OT_safe_depth(Operator):
                         (near, far, applied))
         return {'FINISHED'}
 
+class VIEW3D_MT_lite_heavy(Menu):
+    bl_label = 'Full GPU Modes (May Crash)'
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text='High GPU load on Mali', icon='ERROR')
+        layout.prop_enum(context.space_data.shading, "type", value='MATERIAL')
+        layout.prop_enum(context.space_data.shading, "type", value='RENDERED')
+
+
+class VIEW3D_OT_lite_texture(Operator):
+    bl_idname = 'view3d.lite_texture'
+    bl_label = 'Lite Texture'
+    bl_description = 'Solid texture preview without EEVEE. Switch to Object Mode first'
+
+    @classmethod
+    def poll(cls, context):
+        return (context.area is not None and context.area.type == 'VIEW_3D'
+                and context.mode == 'OBJECT')
+
+    def execute(self, context):
+        space = context.space_data
+        paint_capture(space)
+        for key, value in (('type', 'SOLID'), ('light', 'FLAT'),
+                           ('color_type', 'TEXTURE'), ('show_shadows', False),
+                           ('show_cavity', False), ('show_specular_highlight', False)):
+            set_value(space.shading, key, value)
+        return {'FINISHED'}
+
+
 class WM_OT_surface_check(Operator):
     bl_idname = 'wm.surface_check'
     bl_label = 'Solid Surface Check'
@@ -426,6 +477,7 @@ class WM_OT_safe_gpu(Operator):
             return {'CANCELLED'}
         if self.enabled:
             ENABLED = True
+            guard_shader_editors()
             apply_low_gpu()
         else:
             restore_view()
@@ -472,6 +524,7 @@ def initialize_once():
         bpy.types.VIEW3D_MT_view.append(menu_view)
     if hasattr(bpy.types, 'TOPBAR_MT_file'):
         bpy.types.TOPBAR_MT_file.append(menu_file)
+    guard_shader_editors()
     apply_low_gpu()
     apply_depth_profile(bpy.context)  # One-shot at start, no repeating timer
     return None
@@ -481,6 +534,8 @@ def register():
     bpy.utils.register_class(WM_OT_safe_depth)
     bpy.utils.register_class(WM_OT_safe_gpu)
     bpy.utils.register_class(WM_OT_surface_check)
+    bpy.utils.register_class(VIEW3D_OT_lite_texture)
+    bpy.utils.register_class(VIEW3D_MT_lite_heavy)
     bpy.utils.register_class(VIEW3D_MT_safe_gpu)
     bpy.utils.register_class(WM_OT_prepare_texture_paint)
     bpy.utils.register_class(WM_OT_safe_texture_preview)
@@ -516,4 +571,6 @@ def unregister():
     bpy.utils.unregister_class(VIEW3D_MT_safe_gpu)
     bpy.utils.unregister_class(WM_OT_safe_gpu)
     bpy.utils.unregister_class(WM_OT_surface_check)
+    bpy.utils.unregister_class(VIEW3D_OT_lite_texture)
+    bpy.utils.unregister_class(VIEW3D_MT_lite_heavy)
     bpy.utils.unregister_class(WM_OT_safe_depth)
