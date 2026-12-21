@@ -6,6 +6,7 @@ from bpy.app.handlers import persistent
 
 ENABLED = True
 PREVIOUS_SYSTEM = {}
+PREVIOUS_EDIT = {}
 PREVIOUS_VIEW = {}
 
 # Independent, reversible depth-only viewport profile. Keep all native GPU
@@ -52,23 +53,29 @@ def apply_low_gpu():
         if hasattr(system, name):
             PREVIOUS_SYSTEM.setdefault(name, getattr(system, name))
             set_value(system, name, val)
+    edit = getattr(bpy.context.preferences, 'edit', None)
+    if edit is not None:
+        for name, limit in (('undo_memory_limit', 128), ('undo_steps', 16)):
+            old = getattr(edit, name, None)
+            if old is not None and (old > limit or (name == 'undo_memory_limit' and old == 0)):
+                PREVIOUS_EDIT.setdefault(name, old)
+                set_value(edit, name, limit)
     for space in viewports():
         try:
             key = space.as_pointer()
-            if key in PREVIOUS_VIEW:
-                continue
             sh, ov = space.shading, space.overlay
             shades = (('type', 'SOLID'), ('light', 'FLAT'),
                       ('color_type', 'MATERIAL'), ('show_shadows', False),
-                      ('show_cavity', False), ('show_specular_highlight', False))
+                      ('show_cavity', False), ('show_specular_highlight', False),
+                      ('show_backface_culling', False), ('show_xray', False))
             extras = (('show_floor', False), ('show_ortho_grid', False),
                       ('show_axis_x', False), ('show_axis_y', False),
                       ('show_relationship_lines', False),
                       ('show_motion_paths', False))
-            PREVIOUS_VIEW[key] = (
+            PREVIOUS_VIEW.setdefault(key, (
                 {k: getattr(sh, k) for k, _ in shades if hasattr(sh, k)},
                 {k: getattr(ov, k) for k, _ in extras if hasattr(ov, k)},
-            )
+            ))
             for k, v in shades:
                 set_value(sh, k, v)
             for k, v in extras:
@@ -93,13 +100,16 @@ def restore_view():
     for key, val in PREVIOUS_SYSTEM.items():
         set_value(bpy.context.preferences.system, key, val)
     PREVIOUS_SYSTEM.clear()
+    for key, val in PREVIOUS_EDIT.items():
+        set_value(bpy.context.preferences.edit, key, val)
+    PREVIOUS_EDIT.clear()
     return True
 
 
 @persistent
 def on_load_pre(_unused):
     PREVIOUS_VIEW.clear()
-    PREVIOUS_SYSTEM.clear()
+    # Global preferences survive file loads. Keep their original values.
     PREVIOUS_CLIP.clear()
 
 
@@ -139,7 +149,8 @@ def paint_capture(space):
         return
     sh, ov = space.shading, space.overlay
     shade_fields = ('type', 'light', 'color_type', 'show_shadows',
-                    'show_cavity', 'show_specular_highlight')
+                    'show_cavity', 'show_specular_highlight',
+                    'show_backface_culling', 'show_xray')
     overlay_fields = ('show_floor', 'show_ortho_grid', 'show_axis_x',
                       'show_axis_y', 'show_relationship_lines',
                       'show_motion_paths')
@@ -165,7 +176,8 @@ def apply_paint_profile(context, textured=False):
             for name, val in (('type', 'SOLID'), ('light', 'FLAT'),
                               ('color_type', 'TEXTURE' if textured else 'MATERIAL'),
                               ('show_shadows', False), ('show_cavity', False),
-                              ('show_specular_highlight', False)):
+                              ('show_specular_highlight', False),
+                              ('show_backface_culling', False), ('show_xray', False)):
                 set_value(space.shading, name, val)
             for name in ('show_floor', 'show_ortho_grid',
                          'show_axis_x', 'show_axis_y',
@@ -183,9 +195,12 @@ def paint_image_summary():
     largest = 0
     try:
         for image in bpy.data.images:
-            count += 1
-            if count > 256:
+            if count >= 256:
                 break
+            count += 1
+            # Reading size can acquire an image buffer, even in a diagnostic.
+            if not image.has_data or image.source in {'TILED', 'MOVIE', 'SEQUENCE'}:
+                continue
             dimensions = image.size
             largest = max(largest, int(dimensions[0]), int(dimensions[1]))
     except (AttributeError, RuntimeError, ReferenceError, ValueError, TypeError):
@@ -377,6 +392,27 @@ class WM_OT_safe_depth(Operator):
                         (near, far, applied))
         return {'FINISHED'}
 
+class WM_OT_surface_check(Operator):
+    bl_idname = 'wm.surface_check'
+    bl_label = 'Solid Surface Check'
+    bl_description = 'Show both sides without textures in this view. Use Safe Texture Preview to compare'
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and context.area is not None
+                and context.area.type == 'VIEW_3D' and ENABLED)
+
+    def execute(self, context):
+        space = context.space_data
+        paint_capture(space)
+        for key, value in (('type', 'SOLID'), ('light', 'STUDIO'),
+                           ('color_type', 'SINGLE'), ('show_backface_culling', False),
+                           ('show_xray', False), ('show_shadows', False),
+                           ('show_cavity', False), ('show_specular_highlight', False)):
+            set_value(space.shading, key, value)
+        return {'FINISHED'}
+
+
 class WM_OT_safe_gpu(Operator):
     bl_idname = 'wm.safe_gpu'
     bl_label = 'Safe GPU Performance'
@@ -407,6 +443,7 @@ class VIEW3D_MT_safe_gpu(Menu):
         self.layout.label(text='No Edit Mode timers or bone changes')
         self.layout.separator()
         self.layout.operator('wm.prepare_texture_paint', text='Prepare Texture Paint (Object Mode)')
+        self.layout.operator('wm.surface_check')
         self.layout.operator('wm.safe_texture_preview', text='Safe Texture Preview (No EEVEE)')
         self.layout.operator('wm.paint_diagnostics', text='Write Paint Diagnostics')
         self.layout.separator()
@@ -443,6 +480,7 @@ def initialize_once():
 def register():
     bpy.utils.register_class(WM_OT_safe_depth)
     bpy.utils.register_class(WM_OT_safe_gpu)
+    bpy.utils.register_class(WM_OT_surface_check)
     bpy.utils.register_class(VIEW3D_MT_safe_gpu)
     bpy.utils.register_class(WM_OT_prepare_texture_paint)
     bpy.utils.register_class(WM_OT_safe_texture_preview)
@@ -477,4 +515,5 @@ def unregister():
     bpy.utils.unregister_class(WM_OT_prepare_texture_paint)
     bpy.utils.unregister_class(VIEW3D_MT_safe_gpu)
     bpy.utils.unregister_class(WM_OT_safe_gpu)
+    bpy.utils.unregister_class(WM_OT_surface_check)
     bpy.utils.unregister_class(WM_OT_safe_depth)

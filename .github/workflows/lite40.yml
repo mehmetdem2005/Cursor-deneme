@@ -1,0 +1,24 @@
+name: Verify and publish Lite 40
+on:
+  push:
+    branches: [release/lite40]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and publish signed test APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download android11-v39-audio-safe -p '*.apk' -O v39.apk
+          echo '2fb147512ffed0a183b999dfba638b65f7dd0f61c452b49cc9dd25df3ac7c7b2  v39.apk' | sha256sum -c -
+          cat release/part-* > release/v40.zst
+          zstd -d --long=29 --patch-from=v39.apk release/v40.zst -o Blender-Lite-v40.apk
+          echo '4db7fe8027fb58364839755f242a3be5f6f4fdb3752bc73b21ffa4063cd9db43  Blender-Lite-v40.apk' | sha256sum -c -
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --min-sdk-version 30 Blender-Lite-v40.apk
+          python3 scripts/verify_runtime.py Blender-Lite-v40.apk addon/safe_edit.py addon/touch_modeling.py
+          gh release create android11-v40-lite Blender-Lite-v40.apk --target "$GITHUB_SHA" --title "Blender Lite v40 — Android 11 ARM64 (experimental)" --notes-file V40.md --prerelease
